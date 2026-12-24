@@ -1,8 +1,7 @@
 """Compact nonlinear transfer maps for post-sampling calibration.
 
 The public :class:`NonlinearMap` compiles calibration samples to an NLM1
-uniform-grid block.  Runtime evaluation is implemented by the C core and is
-independent of SciPy; SciPy is used only while compiling monotone cubic maps.
+uniform-grid block with NumPy. Runtime evaluation is implemented by the C core.
 """
 
 from __future__ import annotations
@@ -10,7 +9,6 @@ from __future__ import annotations
 from math import ceil, log2
 
 import numpy as np
-from scipy.interpolate import PchipInterpolator
 
 from ._waveform import (
     CNonlinearMapCore as _CNonlinearMapCore,
@@ -54,6 +52,52 @@ def _storage_code(dtype) -> tuple[np.dtype, int]:
 def _default_table_size(sample_count: int) -> int:
     intervals = max(256, sample_count - 1)
     return (1 << ceil(log2(intervals))) + 1
+
+
+def _endpoint_slope(h0, h1, m0, m1):
+    """One-sided three-point derivative limited to preserve monotonicity."""
+    slope = ((2 * h0 + h1) * m0 - h0 * m1) / (h0 + h1)
+    if np.sign(slope) != np.sign(m0):
+        return 0.0
+    if np.sign(m0) != np.sign(m1) and abs(slope) > 3 * abs(m0):
+        return 3 * m0
+    return slope
+
+
+def _pchip(x, y):
+    """Local cubic coefficients in ascending powers of x - x[i]."""
+    h = np.diff(x)
+    m = np.diff(y) / h
+    slopes = np.empty_like(y)
+    if len(m) == 1:
+        slopes.fill(m[0])
+    else:
+        slopes[0] = _endpoint_slope(h[0], h[1], m[0], m[1])
+        slopes[-1] = _endpoint_slope(h[-1], h[-2], m[-1], m[-2])
+        # Fritsch-Butland weighted harmonic mean. A flat interval forces
+        # both adjacent derivatives to zero, including on decreasing maps.
+        left, right = m[:-1], m[1:]
+        smooth = ((left != 0) & (right != 0)
+                  & (np.signbit(left) == np.signbit(right)))
+        w1, w2 = 2 * h[1:] + h[:-1], h[1:] + 2 * h[:-1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            reciprocal = (w1 / left + w2 / right) / (w1 + w2)
+            slopes[1:-1] = np.where(smooth, 1 / reciprocal, 0.)
+    if not np.isfinite(slopes).all():
+        raise ValueError("calibration slopes must be finite")
+    curvature = (slopes[:-1] + slopes[1:] - 2 * m) / h
+    return y[:-1], slopes[:-1], (m - slopes[:-1]) / h - curvature, curvature / h
+
+
+def _pchip_values(x, powers, points):
+    """Evaluate the source interpolant on an in-domain compilation grid."""
+    i = np.searchsorted(x, points, side="right") - 1
+    np.minimum(i, len(x) - 2, out=i)
+    dx = points - x[i]
+    a, b, c, d = powers
+    # Accumulate low powers first to preserve the historical table rounding.
+    dx2 = dx * dx
+    return a[i] + b[i] * dx + c[i] * dx2 + d[i] * (dx2 * dx)
 
 
 def _compiled_value(coefficients, method, x_min, x_max, point_count, value):
@@ -204,10 +248,10 @@ class NonlinearMap:
             def source_values(points):
                 return np.interp(points, x_values, y_values)
         else:
-            source_curve = PchipInterpolator(
-                x_values, y_values, extrapolate=False)
+            source_curve = _pchip(x_values, y_values)
+
             def source_values(points):
-                return np.asarray(source_curve(points), dtype=np.float64)
+                return _pchip_values(x_values, source_curve, points)
 
         def compile_table(size):
             grid = np.linspace(x_min, x_max, size, dtype=np.float64)
@@ -215,15 +259,10 @@ class NonlinearMap:
             if method_code == NONLINEAR_LINEAR:
                 payload = ordinates
             else:
-                compiled_curve = PchipInterpolator(
-                    grid, ordinates, extrapolate=False)
+                a, b, c, d = _pchip(grid, ordinates)
                 step = (x_max - x_min) / (size - 1)
-                powers = compiled_curve.c
                 payload = np.column_stack((
-                    powers[3],
-                    powers[2] * step,
-                    powers[1] * step**2,
-                    powers[0] * step**3,
+                    a, b * step, c * step**2, d * step**3,
                 )).reshape(-1)
             # Round now so validation covers the serialized precision too.
             return np.asarray(payload, dtype=storage_dtype).astype(

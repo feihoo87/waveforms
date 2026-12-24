@@ -3,7 +3,6 @@ from types import MappingProxyType
 from typing import Optional, Sequence, cast
 
 import numpy as np
-import scipy.sparse as sp
 
 
 def freeze(x):
@@ -19,12 +18,16 @@ def freeze(x):
         return frozenset([freeze(y) for y in x])
     elif isinstance(x, (np.ndarray, np.matrix)):
         x.flags.writeable = False
-    elif isinstance(x, sp.spmatrix):
-        cast(np.ndarray, getattr(x, 'data')).flags.writeable = False
-        if getattr(x, 'format') in {'csr', 'csc', 'bsr'}:
+    elif (callable(getattr(x, "getformat", None))
+          and callable(getattr(x, "getnnz", None))
+          and isinstance(getattr(x, "data", None), np.ndarray)):
+        # Sparse matrices expose storage buffers according to their format.
+        fmt = x.getformat()
+        x.data.flags.writeable = False
+        if fmt in {'csr', 'csc', 'bsr'}:
             cast(np.ndarray, getattr(x, 'indices')).flags.writeable = False
             cast(np.ndarray, getattr(x, 'indptr')).flags.writeable = False
-        elif getattr(x, 'format') == 'coo':
+        elif fmt == 'coo':
             cast(np.ndarray, getattr(x, 'row')).flags.writeable = False
             cast(np.ndarray, getattr(x, 'col')).flags.writeable = False
     elif isinstance(x, bytearray):

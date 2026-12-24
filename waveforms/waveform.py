@@ -16,8 +16,8 @@ from typing import Iterable, cast
 
 import numpy as np
 from numpy import e, inf, pi
-from scipy.signal import sosfilt
 
+from ._signal import filter_sections
 from .distortion import exp_decay_filter, exp_decay_filter_from_cascade
 from .nonlinear import NonlinearMap
 
@@ -366,20 +366,6 @@ def _prepare_filters(filters, sample_rate):
     return _exp_decay_sos(stages, float(sample_rate)) if stages else None
 
 
-def _filter_samples(sig, sos, initial, zi=None):
-    sos = np.asarray(sos)
-    if not sos.flags.writeable:
-        sos = sos.copy()
-    values = sig - initial if initial else sig
-    if zi is None:
-        zi = np.zeros((np.atleast_2d(sos).shape[0], 2),
-                      dtype=np.result_type(sos, values))
-    filtered, zi = sosfilt(sos, values, zi=zi)
-    if initial:
-        filtered = filtered + initial
-    return filtered, zi
-
-
 def _filter_and_finish(sig, sos, dtype, full_scale, out,
                        minimum, maximum, zi=None, initial=None):
     if sos is None:
@@ -390,10 +376,10 @@ def _filter_and_finish(sig, sos, dtype, full_scale, out,
         initial = sig[0] if len(sig) else 0.0
     values_dtype = np.result_type(sig, np.asarray(initial), sos,
                                   zi if zi is not None else np.float64)
-    # Preserve SciPy's complex-coefficient and extended-precision behavior.
+    # The fused C sampling path accepts real coefficients up to float64.
     if (sos.dtype.kind not in 'biuf' or sos.dtype.itemsize > 8
             or values_dtype not in (np.dtype(np.float64), np.dtype(np.complex128))):
-        sig, zi = _filter_samples(sig, sos, initial, zi)
+        sig, zi = filter_sections(sig, sos, zi, initial)
         return _finish_samples(
             sig, dtype, full_scale, out, minimum, maximum), zi
     dtype, bits = _quantization_bits(dtype, out)

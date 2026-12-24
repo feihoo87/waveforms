@@ -11,6 +11,14 @@ We encourage installing waveforms via the pip tool (a python package manager):
 python -m pip install waveforms
 ```
 
+Waveform generation, nonlinear calibration, filter design and predistortion
+run without SciPy. The test suite and comparison benchmarks use SciPy as a
+numerical reference. From a source checkout, install the test dependencies
+with `python -m pip install -e ".[test]"`.
+
+Version 3.8.0 removes the unused `extractKernel`, `zDistortKernel` and
+`phase_curve` functions from `waveforms.distortion`.
+
 To install from the latest source, you need to clone the GitHub repository on your machine.
 ```bash
 git clone https://github.com/feihoo87/waveforms.git

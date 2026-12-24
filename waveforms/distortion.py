@@ -4,9 +4,9 @@ from typing import Sequence, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.fftpack import fft, fftfreq, ifft, ifftshift
-from scipy.optimize import curve_fit, linear_sum_assignment
-from scipy.signal import fftconvolve, lfilter, lfiltic, tf2zpk, zpk2sos, zpk2tf
+
+from ._signal import (centered_convolve, filter_signal, match_roots,
+                      zpk_to_sos, zpk_to_tf)
 
 
 def shift(signal: np.ndarray, delay: float, dt: float) -> np.ndarray:
@@ -62,27 +62,6 @@ def drag_fir(deltas, Ts, *, method="notch"):
     for ai in a:
         h = np.convolve(h, [-1j * ai, 1.0, 1j * ai])
     return h
-
-
-def extractKernel(sig_in, sig_out, sample_rate, bw=None, skip=0):
-    corr = fft(sig_in) / fft(sig_out)
-    ker = np.real(ifftshift(ifft(corr)))
-    if bw is not None and bw < 0.5 * sample_rate:
-        k = np.exp(-0.5 * np.linspace(-3.0, 3.0, int(2 * sample_rate / bw))**2)
-        ker = np.convolve(ker, k / k.sum(), mode='same')
-    return ker[int(skip):len(ker) - int(skip)]
-
-
-def zDistortKernel(dt: float, params: Sequence[tuple]) -> np.ndarray:
-    t = 3 * np.asarray(params)[:, 0].max()
-    omega = 2 * np.pi * fftfreq(int(t / dt) + 1, dt)
-
-    H = 1
-    for tau, A in params:
-        H += (1j * A * omega * tau) / (1j * omega * tau + 1)
-
-    ker = cast(NDArray[np.complex128], ifftshift(ifft(1 / H))).real
-    return ker
 
 
 def high_pass_filter(tau, sample_rate):
@@ -215,7 +194,7 @@ def exp_decay_filter_to_cascade(
     stage_amp = np.ones(len(tau_array), dtype=float)
     if len(real_zeros):
         costs = np.abs(1 - scaled_rates[:, None] / real_zeros[None, :])
-        pole_indices, zero_indices = linear_sum_assignment(costs)
+        pole_indices, zero_indices = match_roots(costs)
         stage_amp[pole_indices] = (
             1 - scaled_rates[pole_indices] / real_zeros[zero_indices]
         )
@@ -321,15 +300,14 @@ def exp_decay_filter(
         inv (bool): if True, the filter is inverted
         output (str): output type, 'ba' for numerator (b) and denominator (a)
             polynomials, 'sos' for second-order sections, 'zpk' for zeros (z),
-            poles (p) and gain (k). See scipy.signal.lfilter for more.
+            poles (p) and gain (k).
 
     Returns:
         if output is 'ba', return (b, a) array like, numerator (b) and denominator (a)
-        polynomials of the IIR filter. See scipy.signal.lfilter for more.
+        polynomials of the IIR filter.
         if output is 'sos', return array of second-order filter coefficients with shape
-        (n_sections, 6). See scipy.signal.sosfilt for more.
+        (n_sections, 6), with rows [b0, b1, b2, 1, a1, a2].
         if output is 'zpk', return (z, p, k) array like, zeros (z), poles (p) and gain (k).
-        See scipy.signal.zpk2tf for more.
     
     Raises:
         ValueError: if output is not 'ba', 'sos', or 'zpk'
@@ -356,10 +334,10 @@ def exp_decay_filter(
     k = cast(float, (np.prod(1 - p) / np.prod(1 - z)).real)
 
     if output == 'sos':
-        return cast(NDArray[np.float64], zpk2sos(z, p, k))
+        return cast(NDArray[np.float64], zpk_to_sos(z, p, k))
     elif output == 'ba':
         return cast(tuple[NDArray[np.float64], NDArray[np.float64]],
-                    zpk2tf(z, p, k))
+                    zpk_to_tf(z, p, k))
     elif output == 'zpk':
         return z, p, k
     else:
@@ -412,11 +390,11 @@ def combine_filters(
 
     Args:
         filters (list): list of (b, a) array like, numerator (b) and denominator
-        (a) polynomials of the IIR filter. See scipy.signal.lfilter for more.
+        (a) polynomials of the IIR filter.
 
     Returns:
         tuple: (b, a) array like, numerator (b) and denominator (a)
-        polynomials of the combined filter. See scipy.signal.lfilter for more.
+        polynomials of the combined filter.
     """
     b, a = np.poly1d([1.0]), np.poly1d([1.0])
     for b_, a_ in filters:
@@ -455,16 +433,13 @@ def stable_filter(exp_decay_filters: list, sample_rate: float):
     """
     filters = []
     for amp, tau in exp_decay_filters:
-        a, b = cast(tuple[NDArray[np.float64], NDArray[np.float64]],
+        b, a = cast(tuple[NDArray[np.float64], NDArray[np.float64]],
                     exp_decay_filter(amp, tau, sample_rate))
-        filters.append((b, a))
+        # Test stability of the inverse used for predistortion.
+        filters.append((a, b))
 
-    b, a = combine_filters(filters)
-    z, p, k = tf2zpk(b, a)
-    if np.all(np.abs(p) < 1):
-        return True
-    else:
-        return False
+    _, a = combine_filters(filters)
+    return bool(np.all(np.abs(np.roots(a)) < 1))
 
 
 def predistort(
@@ -475,47 +450,21 @@ def predistort(
         initial_x: np.ndarray | None = None,
         initial_y: np.ndarray | None = None,
         zi: np.ndarray | None = None,
-        return_zf: bool = False) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        return_zf: bool = False) -> np.ndarray | tuple[np.ndarray, np.ndarray | None]:
+    """Apply the combined IIR and then an optional centered FIR kernel.
+
+    Supply newest-first input/output histories or the previous IIR state
+    `zi`. With no IIR stages, the returned state is `zi` unchanged.
+    """
+    zf = zi
     if filters is not None:
         b, a = combine_filters(filters)
-        z, p, k = tf2zpk(b, a)
-        if np.all(np.abs(p) < 1):
-            pass
-        else:
+        if not np.all(np.abs(np.roots(a)) < 1):
             warnings.warn('Warning: filter is unstable')
-
-        if zi is None:
-            if initial_x is None:
-                initial_x = np.full((len(b) - 1, ), initial)
-            else:
-                initial_x = np.asarray(initial_x)[:len(b) - 1]
-            if initial_y is None:
-                initial_y = np.full((len(a) - 1, ), initial)
-            else:
-                initial_y = np.asarray(initial_y)[:len(a) - 1]
-            zi = lfiltic(
-                b,
-                a,
-                initial_y,
-                initial_x,
-            )
-        sig, zf = lfilter(b, a, sig, zi=zi)
-
-    if ker is None:
-        if return_zf:
-            return sig, zf
-        else:
-            return sig
-
-    size = len(sig)
-    sig = np.hstack((np.zeros_like(sig), sig, np.zeros_like(sig)))
-    start = size + len(ker) // 2
-    stop = start + size
-    points = fftconvolve(sig, ker, mode='full')[start:stop]
-    if return_zf:
-        return points, zf
-    else:
-        return points
+        sig, zf = filter_signal(sig, b, a, zi, initial, initial_x, initial_y)
+    if ker is not None:
+        sig = centered_convolve(sig, ker)
+    return (sig, zf) if return_zf else sig
 
 
 def distort(points, params, sample_rate, initial=0.0):
@@ -525,60 +474,3 @@ def distort(points, params, sample_rate, initial=0.0):
                     exp_decay_filter(amp, abs(tau), sample_rate))
         filters.append((b, a))
     return predistort(points, filters, initial=initial)
-
-
-def phase_curve(t, params, df_dphi, pulse_width, start, wav, sample_rate):
-    lim = max(np.max(np.abs(t)), 20e-6)
-    num = round(2 * lim * sample_rate)
-    tlist = np.arange(num) / sample_rate - lim
-    points = wav(tlist)
-
-    pulse_points = round(pulse_width * sample_rate)
-    start_points = round((start + pulse_width) * sample_rate) - 1
-
-    ker = np.hstack(
-        [np.ones(pulse_points) / sample_rate,
-         np.zeros(start_points)])
-
-    points = np.convolve(2 * np.pi * df_dphi *
-                         distort(points, params, sample_rate),
-                         ker,
-                         mode='same')
-    return np.interp(t, tlist, points)
-
-
-if __name__ == '__main__':
-    import matplotlib.pyplot as plt  # pyright: ignore[reportMissingImports]
-
-    from waveforms import square
-
-    data = np.load('Z_distortion.npz')
-
-    x = data['time'] * 1e-6
-    y = data['phase']
-    df_dphi = 4343.313e6
-
-    sample_rate = 2e9
-    wav = 0.1 * (square(2e-6) << 1e-6)
-
-    def f(t, *params):
-        return phase_curve(t, params, df_dphi, 10e-9, 25e-9, wav, sample_rate)
-
-    params = [-0.03, 0.1e-6, 0.02, 0.3e-6]
-    popt, pcov = curve_fit(f, x, y, p0=params)
-
-    plt.plot(x / 1e-6, y, 'o')
-    plt.semilogx(
-        x / 1e-6,
-        phase_curve(x,
-                    params,
-                    df_dphi,
-                    10e-9,
-                    0,
-                    wav=wav,
-                    sample_rate=sample_rate))
-    plt.plot(x / 1e-6, f(x, *popt))
-
-    plt.xlabel('delay [us]')
-    plt.ylabel('phase')
-    plt.show()

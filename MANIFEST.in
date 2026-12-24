@@ -2,6 +2,7 @@ include waveforms/_cwaveform.h
 include waveforms/_cwaveform.c
 include waveforms/_cwaveform.md
 include waveforms/_waveform.pyx
+include waveforms/_filters.pyx
 include waveforms/_waveform.pyi
 include waveforms/Waveform.g4
 include MANIFEST.in
