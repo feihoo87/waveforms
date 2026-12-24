@@ -16,7 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.14t']
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Ubuntu 26.04 links libm symbols newer than the manylinux_2_34 target.
+        os: [ubuntu-24.04, windows-latest, macos-15]
 
     runs-on: ${{ matrix.os }}
 
@@ -54,7 +55,7 @@ jobs:
         python benchmarks/benchmark_simd.py --count 1000000 --repeats 7
         python benchmarks/benchmark_nonlinear.py --count 1000000 --repeats 7
     - name: Coveralls
-      if: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
+      if: ${{ runner.os == 'Linux' && matrix.python-version == '3.12' }}
       continue-on-error: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -65,7 +66,7 @@ jobs:
         pip install build setuptools wheel twine
         python -m build
     - name: Repair package
-      if: ${{ matrix.os == 'ubuntu-latest' }}
+      if: ${{ runner.os == 'Linux' }}
       run: |
         pip install auditwheel
         wheel_file=dist/*.whl
