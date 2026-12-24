@@ -90,21 +90,17 @@ def main():
         )
         stack.start = -20e-9
         stack.stop = event_count * spacing
-        stack.sample_rate = rate
         return stack
 
     pulse = make_pulse()
     pulse.start = -20e-9
     pulse.stop = 20e-9
-    pulse.sample_rate = rate
     pulse_equivalent = make_pulse()
     pulse_equivalent.start = pulse.start
     pulse_equivalent.stop = pulse.stop
-    pulse_equivalent.sample_rate = rate
     complex_wave = pulse + 0.5j * (pulse >> 2e-9)
     complex_wave.start = pulse.start
     complex_wave.stop = pulse.stop
-    complex_wave.sample_rate = rate
 
     stacks = {count: make_stack(count) for count in (100, 1000, 10_000)}
     overlap_stacks = {
@@ -138,13 +134,13 @@ def main():
 
     current_integer_sampling = False
     try:
-        stacks[100].sample(dtype=np.int16)
+        stacks[100].sample(rate, dtype=np.int16)
         current_integer_sampling = True
     except TypeError:
         pass
 
     def external_dac16(stack):
-        values = stack.sample()
+        values = stack.sample(rate)
         return np.clip(
             np.rint(values * 32768), -32768, 32767
         ).astype(np.int16)
@@ -158,8 +154,8 @@ def main():
     def cold_sample(stack, dtype=None):
         clear_sample_cache(stack)
         if dtype is None:
-            return stack.sample()
-        return stack.sample(dtype=dtype)
+            return stack.sample(rate)
+        return stack.sample(rate, dtype=dtype)
 
     for count in (1000, 10_000):
         stack = stacks[count]
@@ -167,13 +163,15 @@ def main():
         metrics[f"evaluate.stack{count}_direct"] = measure(
             lambda stack=stack, grid=grid: stack(grid)
         )
-        metrics[f"sample.stack{count}_float"] = measure(stack.sample)
+        metrics[f"sample.stack{count}_float"] = measure(
+            lambda stack=stack: stack.sample(rate)
+        )
         metrics[f"sample.stack{count}_float_cold"] = measure(
             lambda stack=stack: cold_sample(stack)
         )
         if current_integer_sampling:
             metrics[f"sample.stack{count}_dac16"] = measure(
-                lambda stack=stack: stack.sample(dtype=np.int16)
+                lambda stack=stack: stack.sample(rate, dtype=np.int16)
             )
             metrics[f"sample.stack{count}_dac16_cold"] = measure(
                 lambda stack=stack: cold_sample(stack, np.int16)
@@ -188,24 +186,26 @@ def main():
 
         overlap = overlap_stacks[count]
         metrics[f"sample.overlap_stack{count}_float"] = measure(
-            overlap.sample
+            lambda stack=overlap: stack.sample(rate)
         )
         metrics[f"sample.overlap_stack{count}_float_cold"] = measure(
             lambda stack=overlap: cold_sample(stack)
         )
         if current_integer_sampling:
             metrics[f"sample.overlap_stack{count}_dac16"] = measure(
-                lambda stack=overlap: stack.sample(dtype=np.int16)
+                lambda stack=overlap: stack.sample(rate, dtype=np.int16)
             )
         else:
             metrics[f"sample.overlap_stack{count}_dac16"] = measure(
                 lambda stack=overlap: external_dac16(stack)
             )
 
-    metrics["sample.varied_stack1000_float"] = measure(varied_stack.sample)
+    metrics["sample.varied_stack1000_float"] = measure(
+        lambda: varied_stack.sample(rate)
+    )
     if current_integer_sampling:
         metrics["sample.varied_stack1000_dac16"] = measure(
-            lambda: varied_stack.sample(dtype=np.int16)
+            lambda: varied_stack.sample(rate, dtype=np.int16)
         )
     else:
         metrics["sample.varied_stack1000_dac16"] = measure(

@@ -36,14 +36,13 @@ def benchmark(count, rate, repeats):
 
     pulse.start = start
     pulse.stop = stop
-    pulse.sample_rate = rate
 
     cases = {
         "evaluate_supported": lambda: pulse(positions),
         "evaluate_power_fallback": lambda: powered(positions),
-        "sample_float64": lambda: pulse.sample(dtype=np.float64),
-        "sample_int16": lambda: pulse.sample(dtype=np.int16),
-        "sample_int32": lambda: pulse.sample(dtype=np.int32),
+        "sample_float64": lambda: pulse.sample(rate, dtype=np.float64),
+        "sample_int16": lambda: pulse.sample(rate, dtype=np.int16),
+        "sample_int32": lambda: pulse.sample(rate, dtype=np.int32),
         "quantize_int16": lambda: quantize_samples(values, 16),
         "quantize_int32": lambda: quantize_samples(values, 32),
     }

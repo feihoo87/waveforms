@@ -30,7 +30,7 @@ def cases(wf, count):
     x = np.linspace(-1, 1, 65)
     y = np.tanh(1.7 * x)
     wave = .8 * wf.cos(2 * np.pi * 100e6)
-    wave.start, wave.stop, wave.sample_rate = 0., count / rate, rate
+    wave.start, wave.stop = 0., count / rate
 
     def compile_map():
         return wf.NonlinearMap.from_samples(x, y, table_size=4097)
@@ -48,13 +48,13 @@ def cases(wf, count):
     mapping = compile_map()
     low, high = [butter(3, .15)], [butter(8, .25)]
     return {
-        "plain": lambda: wave.sample(),
+        "plain": lambda: wave.sample(rate),
         "map_apply": lambda: mapping(values),
-        "warm_sos": lambda: wave.sample(filters=stages),
+        "warm_sos": lambda: wave.sample(rate, filters=stages),
         "mapped_sos_int16": lambda: wave.sample(
-            filters=stages, nonlinear=mapping, dtype=np.int16),
+            rate, filters=stages, nonlinear=mapping, dtype=np.int16),
         "chunked": lambda: np.concatenate(list(
-            wave.sample(filters=stages, chunk_size=16384))),
+            wave.sample(rate, filters=stages, chunk_size=16384))),
         "compile_sos": compile_sos,
         "compile_pchip": compile_map,
         "cascade": lambda: wf.exp_decay_filter_to_cascade(

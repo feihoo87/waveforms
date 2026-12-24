@@ -16,8 +16,17 @@ run without SciPy. The test suite and comparison benchmarks use SciPy as a
 numerical reference. From a source checkout, install the test dependencies
 with `python -m pip install -e ".[test]"`.
 
-Version 3.8.0 removes the unused `extractKernel`, `zDistortKernel` and
-`phase_curve` functions from `waveforms.distortion`.
+### Upgrading to 4.0.0
+
+Pass the sampling rate in Hz to every `sample(rate)` or `sample_iq(rate)`
+call. Remove assignments to `wave.sample_rate`. Waveforms and stacks now
+have fixed attributes. Regenerate any waveforms saved as 3.x pickles.
+
+You can now bind `wave.filters = (amp, tau)` directly for a parallel sum of
+exponential tails. The existing `{tau: amp}` mapping still describes a cascade.
+See [predistortion](#sample-rate-independent-predistortion) for examples.
+
+### Building from source
 
 To install from the latest source, you need to clone the GitHub repository on your machine.
 ```bash
@@ -92,7 +101,10 @@ default is 120 GHz. A different process-wide time resolution may be selected
 before the first waveform is constructed; the same C representation and
 evaluator continue to be used. The setting is locked by the first object.
 
-`sample()` has integer-grid fast paths for 500 MHz, 1 GHz, 1.2 GHz, 2 GHz,
+`sample(sample_rate, ...)` and `sample_iq(sample_rate, ...)` require the rate in
+Hz on every call. Set `start` and `stop` in seconds on the waveform or stack.
+
+`sample` has integer-grid fast paths for 500 MHz, 1 GHz, 1.2 GHz, 2 GHz,
 2.4 GHz, 2.5 GHz, 4 GHz, 6 GHz, 8 GHz, and 10 GHz. Real waveforms can be
 quantized directly to signed DAC buffers:
 
@@ -111,6 +123,8 @@ assert isinstance(z, wf.ComplexWaveform)
 
 stack = wf.ComplexWaveVStack([z, z >> 20e-9])
 samples = stack(t)  # complex NumPy array
+stack.start, stack.stop = -20e-9, 40e-9
+i, q = stack.sample_iq(sample_rate=2.4e9)
 ```
 
 Real waveforms and stacks therefore avoid complex storage and arithmetic for
@@ -138,9 +152,8 @@ frequency_to_flux = wf.NonlinearMap.from_samples(
 
 trajectory.start = 0
 trajectory.stop = 200e-9
-trajectory.sample_rate = 2_400_000_000
 trajectory.nonlinear = frequency_to_flux
-flux_samples = trajectory.sample(dtype=np.int16)
+flux_samples = trajectory.sample(sample_rate=2_400_000_000, dtype=np.int16)
 ```
 
 The sampling order is waveform accumulation, nonlinear mapping, optional SOS
@@ -157,7 +170,7 @@ Every waveform and stack has output limits, defaulting to `min=-np.inf` and
 ```python
 stack.min = -0.2
 stack.max = 0.3
-samples = stack.sample()  # limit after the complete calibration/filter chain
+samples = stack.sample(sample_rate=2_400_000_000)
 ```
 
 Limits apply to whole and chunked sampling, including `out=` buffers and
@@ -166,24 +179,45 @@ uses the same final limits. The filter state continues from the unclipped
 filtered signal across chunks. DAC `full_scale` controls integer conversion
 and saturation separately from these amplitude limits.
 
-`filters` is a `defaultdict(float)` mapping exponential cascade time constants
-`tau` (in seconds) to amplitudes `amp`, independent of the sampling clock:
+### Sample-rate-independent predistortion
+
+Assign `(amp, tau)` directly to a waveform or stack. Use two scalars for one
+exponential tail or two equal-length 1D sequences for a parallel sum of tails.
+Time constants `tau` are positive and measured in seconds. Reuse the same
+waveform and calibration at different rates by passing the rate to `sample`.
 
 ```python
-stack.filters[100e-9] += 0.12
-stack.filters[2e-6] += -0.04
-samples = stack.sample(sample_rate=2_400_000_000)
-unfiltered = stack.sample(filters={})  # bypass predistortion for this call
+import waveforms as wf
+
+pulse = wf.gaussian(12e-9) >> 20e-9
+pulse.start, pulse.stop = 0, 200e-9
+amp, tau = [0.12, -0.04], [100e-9, 2e-6]
+pulse.filters = amp, tau
+
+samples_1g = pulse.sample(sample_rate=1e9)
+samples_2g4 = pulse.sample(sample_rate=2.4e9)
+single_tail = pulse.sample(1e9, filters=(0.12, 100e-9))
+unfiltered = pulse.sample(1e9, filters={})
 ```
 
-The parameters describe cascade stages, not a parallel sum of exponential
-terms. Sampling uses `exp_decay_filter_from_cascade` followed by
-`exp_decay_filter(..., inv=True, output="sos")` at the actual sample rate:
-filtering defaults to **predistortion**. Coefficients are cached by parameter
-values and sample rate; changing an amplitude or the clock takes effect on the
-next sampling call. Only the parameters are saved by pickle, not cached SOS
-coefficients. Assign a mapping to replace them, or `None` to clear them. The old
-`(sos, initial)` representation is no longer accepted.
+Assignment copies the parameters. Sampling uses the same parallel model as
+`exp_decay_filter(amp, tau, sample_rate, inv=True)`. The `filters=` argument to
+`sample()` or `sample_iq()` overrides the bound parameters for one call.
+Assign `pulse.filters = None` to clear them.
+
+For **cascaded stages**, use a `{tau: amp}` mapping. The default is a
+`defaultdict(float)`, so each amplitude can be adjusted in place.
+
+```python
+pulse.filters = {100e-9: 0.12}
+pulse.filters[2e-6] += -0.04
+```
+
+Sampling converts cascades with `exp_decay_filter_from_cascade` before
+designing the inverse filter. Both forms use an internal cache of SOS
+coefficients keyed by the model, parameters and actual sample rate.
+Pickle saves the bound parameters and leaves out the cached coefficients.
+The old `(sos, initial)` representation is no longer accepted.
 
 The initial level is the first sample **after nonlinear mapping**, before
 output limiting: the system is assumed to have held that level indefinitely

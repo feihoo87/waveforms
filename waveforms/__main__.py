@@ -25,8 +25,7 @@ def sample(sample_rate, start, duration, stop, amplitude, waveform, output):
     if duration > 0 and stop == 1:
         stop = start + duration
     wav.stop = stop
-    wav.sample_rate = sample_rate
-    points = wav.sample()
+    points = wav.sample(sample_rate)
     points = points * amplitude
     np.save(output, points)
 

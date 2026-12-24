@@ -133,25 +133,24 @@ def test_waveform_sampling_order_chunking_quantization_and_pickle():
     waveform = wf.t()
     waveform.start = 0.0
     waveform.stop = 1.0
-    waveform.sample_rate = sample_rate
     waveform.nonlinear = mapping
     waveform.filters = {.04: .2}
 
     raw = np.arange(sample_rate, dtype=np.float64) / sample_rate
     expected = sosfilt(sos, mapping(raw))
-    actual = waveform.sample()
+    actual = waveform.sample(sample_rate)
     assert np.allclose(actual, expected, rtol=3e-14, atol=3e-14)
-    chunks = np.concatenate(list(waveform.sample(chunk_size=73)))
+    chunks = np.concatenate(list(waveform.sample(sample_rate, chunk_size=73)))
     assert np.allclose(chunks, expected, rtol=3e-14, atol=3e-14)
 
     expected_int16 = quantize_samples(expected, 16)
     output = np.empty(sample_rate, dtype=np.int16)
-    assert waveform.sample(dtype=np.int16, out=output) is output
+    assert waveform.sample(sample_rate, dtype=np.int16, out=output) is output
     assert np.array_equal(output, expected_int16)
 
     restored = pickle.loads(pickle.dumps(waveform))
     assert restored.nonlinear == mapping
-    assert np.array_equal(restored.sample(), actual)
+    assert np.array_equal(restored.sample(sample_rate), actual)
 
 
 def test_stack_mapping_happens_after_event_accumulation():
@@ -159,11 +158,10 @@ def test_stack_mapping_happens_after_event_accumulation():
     stack = wf.WaveVStack([pulse, pulse])
     stack.start = -0.25
     stack.stop = 0.25
-    stack.sample_rate = 1000
     stack.nonlinear = wf.NonlinearMap.from_samples(
         [0.0, 0.4, 0.8], [0.0, 0.16, 0.64], table_size=257,
     )
-    samples = stack.sample()
+    samples = stack.sample(1000)
     assert np.allclose(samples, 0.64, atol=2e-14)
     assert not np.allclose(samples, 0.32)
 
@@ -179,11 +177,10 @@ def test_complex_waveform_uses_explicit_component_maps():
     waveform = wf.ComplexWaveform(0.5, 0.25)
     waveform.start = 0.0
     waveform.stop = 1.0
-    waveform.sample_rate = 16
     waveform.nonlinear = (real_map, imag_map)
     expected = real_map(0.5) + 1j * imag_map(0.25)
-    assert np.allclose(waveform.sample(), expected)
-    i, q = waveform.sample_iq(dtype=np.int16)
+    assert np.allclose(waveform.sample(16), expected)
+    i, q = waveform.sample_iq(16, dtype=np.int16)
     assert np.array_equal(i, quantize_samples(
         np.full(16, expected.real), 16))
     assert np.array_equal(q, quantize_samples(
@@ -191,7 +188,7 @@ def test_complex_waveform_uses_explicit_component_maps():
 
     waveform.nonlinear = real_map
     with pytest.raises(TypeError, match="complex waveforms require"):
-        waveform.sample()
+        waveform.sample(16)
 
 
 @pytest.mark.parametrize("method", ["linear", "monotone_cubic"])

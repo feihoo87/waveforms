@@ -138,7 +138,7 @@ def test_invalid_state_and_output():
 
 def _wave():
     wave = .4 + .5 * wf.cos(6 * np.pi)
-    wave.start, wave.stop, wave.sample_rate = 0., 1., 1024
+    wave.start, wave.stop = 0., 1.
     wave.min, wave.max = -.15, .27
     return wave
 
@@ -167,18 +167,18 @@ def test_scipy_fallback(coefficient_dtype):
 def test_pipeline_output_casting_and_single_section():
     wave = _wave()
     wave.filters = {.04: .2}
-    expected = wave.sample()
+    expected = wave.sample(1024)
     for dtype in (None, np.float32, np.float64):
         for stride in (1, 2):
             output = np.empty(1024 * stride)[::stride]
-            result = wave.sample(dtype=dtype, out=output)
+            result = wave.sample(1024, dtype=dtype, out=output)
             assert result is output
             np.testing.assert_array_equal(result, expected.astype(dtype or np.float64))
     expected_i16 = quantize_samples(expected, 16)
-    np.testing.assert_array_equal(wave.sample(dtype=np.int16), expected_i16)
-    np.testing.assert_allclose(np.concatenate(list(wave.sample(chunk_size=31))),
+    np.testing.assert_array_equal(wave.sample(1024, dtype=np.int16), expected_i16)
+    np.testing.assert_allclose(np.concatenate(list(wave.sample(1024, chunk_size=31))),
                                expected, rtol=3e-13, atol=3e-14)
     with pytest.raises(TypeError, match="dtype"):
-        wave.sample(dtype=np.int16, out=np.empty(1024))
+        wave.sample(1024, dtype=np.int16, out=np.empty(1024))
     with pytest.raises(ValueError, match="contiguous"):
-        wave.sample(out=np.empty(2048, dtype=np.int16)[::2])
+        wave.sample(1024, out=np.empty(2048, dtype=np.int16)[::2])

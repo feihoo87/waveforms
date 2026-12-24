@@ -86,15 +86,15 @@ def test_stack_template_quantization_blocks_and_clipped_placements(
         [pulse], np.zeros(events, dtype=np.uint32),
         np.arange(events, dtype=np.int64) * wf.time_to_tick(600e-9), scales)
     stack.start, stack.stop = 0., (events - 1) * 600e-9
-    stack.sample_rate = 2_400_000_000
     stack.offset = offset
     if limited:
         stack.min, stack.max = -.3, .35
     restored = pickle.loads(pickle.dumps(stack)) >> (7 / 120e9)
-    expected = reference_quantize(restored.sample(), bits, .7)
-    np.testing.assert_array_equal(restored.sample(dtype=expected.dtype, full_scale=.7), expected)
+    expected = reference_quantize(restored.sample(2.4e9), bits, .7)
+    np.testing.assert_array_equal(
+        restored.sample(2.4e9, dtype=expected.dtype, full_scale=.7), expected)
     output = np.empty_like(expected)
-    assert restored.sample(out=output, full_scale=.7) is output
+    assert restored.sample(2.4e9, out=output, full_scale=.7) is output
     np.testing.assert_array_equal(output, expected)
 
 
@@ -116,21 +116,21 @@ def test_drag_vector_evaluation_and_cold_template_plan(block, width):
         templates, np.arange(31, dtype=np.uint32) % len(templates), delays,
         np.resize([.5, -.75, 1.], 31))
     stack.start, stack.stop = 0., 90 * width
-    stack.sample_rate = 2_400_000_000
     restored = pickle.loads(pickle.dumps(stack)) >> (7 / 120e9)
     block_before_sampling = restored.to_bytes()
-    count = len(restored.sample())
+    count = len(restored.sample(2.4e9))
     scalar = restored._core.sample(0, count, 50, 1, 7, 0.)
-    np.testing.assert_allclose(restored.sample(), scalar, rtol=2e-14, atol=2e-14)
+    np.testing.assert_allclose(restored.sample(2.4e9), scalar, rtol=2e-14, atol=2e-14)
     for bits in (16, 32):
         expected = reference_quantize(scalar, bits, 1.)
-        np.testing.assert_array_equal(restored.sample(dtype=expected.dtype), expected)
+        np.testing.assert_array_equal(
+            restored.sample(2.4e9, dtype=expected.dtype), expected)
     assert restored.to_bytes() == block_before_sampling
 
 
 def test_drag_plan_falls_back_for_unsupported_companion_nodes():
     pulse = wf.drag(5e9, 1e-6, delta=-200e6, block_freq=80e6) * wf.mollifier(1e-6)
     stack = wf.WaveVStack.from_events([pulse], [0], [0], [.7])
-    stack.start, stack.stop, stack.sample_rate = 0., 1e-6, 2_400_000_000
+    stack.start, stack.stop = 0., 1e-6
     expected = stack._core.sample(0, 2400, 50, 1, 0, 0.)
-    np.testing.assert_array_equal(stack.sample(), expected)
+    np.testing.assert_array_equal(stack.sample(2.4e9), expected)

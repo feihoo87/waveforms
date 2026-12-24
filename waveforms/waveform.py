@@ -10,7 +10,7 @@ from __future__ import annotations
 import io
 import struct
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Iterable, cast
 
@@ -48,6 +48,10 @@ _COMPLEX_HEADER = struct.Struct("<4sII")
 _INF_TICK = np.iinfo(np.int64).max
 _C_CLOCK_ACTIVE = get_time_resolution() == 1 / _CORE_TICKS_PER_SECOND
 _C_CLOCK_LOCKED = False
+
+_FilterValues = float | Sequence[float] | np.ndarray
+_FilterSpec = Mapping[float, float] | tuple[_FilterValues, _FilterValues]
+_DecayPair = tuple[float, float] | tuple[tuple[float, ...], tuple[float, ...]]
 
 
 def set_time_resolution(value):
@@ -104,8 +108,10 @@ def _copy_sampling_metadata(source, target):
     target.max = source.max
     target.start = source.start
     target.stop = source.stop
-    target.sample_rate = source.sample_rate
-    target.filters = source._filters
+    # Complex stacks copy metadata for each channel on every chunk. Only
+    # mutable cascade mappings need a fresh copy of the bound parameters.
+    filters = source._filters
+    target._filters = filters.copy() if isinstance(filters, defaultdict) else filters
     target.nonlinear = source.nonlinear
     target.label = source.label
     return target
@@ -335,13 +341,39 @@ def _real_sampling_output(dtype, bits, out):
     return None
 
 
+def _decay_pair(value) -> _DecayPair:
+    """Snapshot parallel exponential terms without choosing a sampling clock."""
+    message = ("filters must be an (amp, tau) pair of real scalars or "
+               "one-dimensional arrays, or a mapping from tau (seconds) to amp")
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise TypeError(message)
+    amp, tau = map(np.asarray, value)
+    if any(x.ndim > 1 or x.dtype.kind not in 'iuf' for x in (amp, tau)):
+        raise TypeError(message)
+    if amp.shape != tau.shape:
+        raise ValueError("amp and tau must both be scalars or have the same length")
+    amp, tau = amp.astype(float, copy=False), tau.astype(float, copy=False)
+    if not np.isfinite(amp).all() or not np.isfinite(tau).all():
+        raise ValueError("amp and tau must contain only finite values")
+    if np.any(tau <= 0):
+        raise ValueError("tau must contain only positive values")
+    if amp.ndim == 0:
+        return float(amp), float(tau)
+    return tuple(amp.tolist()), tuple(tau.tolist())
+
+
 @lru_cache(maxsize=128)
-def _exp_decay_sos(stages, sample_rate):
-    """Compile a snapshot of cascade parameters for one sampling clock."""
+def _exp_decay_sos(parameters, sample_rate, *, cascade):
+    """Compile parallel terms or cascade stages for one sampling clock."""
     if not np.isfinite(sample_rate) or sample_rate <= 0:
         raise ValueError("sample_rate must be a finite positive number")
-    amp, tau = exp_decay_filter_from_cascade(
-        [(amp, tau) for tau, amp in stages])
+    if cascade:
+        amp, tau = exp_decay_filter_from_cascade(
+            [(amp, tau) for tau, amp in parameters])
+    else:
+        amp, tau = parameters
+        if not np.any(amp):
+            return None
     sos = np.ascontiguousarray(
         exp_decay_filter(amp, tau, sample_rate, inv=True, output='sos'),
         dtype=np.float64)
@@ -352,18 +384,24 @@ def _exp_decay_sos(stages, sample_rate):
     return sos
 
 
-def _prepare_filters(filters, sample_rate):
+def _prepare_filters(filters, sample_rate, *, default=None):
+    # Bound pairs are already immutable. Snapshot per-call overrides once,
+    # before returning a chunk iterator.
     if filters is None:
-        return None
-    if not isinstance(filters, Mapping):
-        raise TypeError("filters must be a mapping from tau (seconds) to amp")
+        filters = default
+    elif not isinstance(filters, Mapping):
+        filters = _decay_pair(filters)
     if not filters:
         return None
+    if isinstance(filters, tuple):
+        return _exp_decay_sos(filters, float(sample_rate), cascade=False)
     # Ignore missing-key/default-zero entries and key the cache by values, so
     # edits through filters[tau] += amp take effect on the next sampling call.
     stages = tuple(sorted((float(tau), float(amp))
                           for tau, amp in filters.items() if amp != 0))
-    return _exp_decay_sos(stages, float(sample_rate)) if stages else None
+    if not stages:
+        return None
+    return _exp_decay_sos(stages, float(sample_rate), cascade=True)
 
 
 def _filter_and_finish(sig, sos, dtype, full_scale, out,
@@ -446,7 +484,7 @@ def _nonlinear_component(nonlinear, index):
     return None
 
 
-def _sample_iq(owner, sample_rate=None, out=None, chunk_size=None,
+def _sample_iq(owner, sample_rate: float, out=None, chunk_size=None,
                function_lib=None, filters=None, dtype=np.int16,
                full_scale=1.0, nonlinear=None):
     """Sample a complex wrapper as separate real I/Q buffers."""
@@ -493,21 +531,24 @@ class _WaveformMeta(type):
 class Waveform(metaclass=_WaveformMeta):
     """Common base class for every real, complex, and stacked waveform."""
 
+    __slots__ = ("start", "stop", "min", "max", "_filters", "nonlinear",
+                 "label", "__weakref__")
+
     start: float | None
     stop: float | None
-    sample_rate: float | None
-    _filters: defaultdict[float, float] | None
+    _filters: defaultdict[float, float] | _DecayPair | None
     nonlinear: NonlinearMap | tuple[NonlinearMap | None, NonlinearMap | None] | None
     min: float
     max: float
 
     @property
-    def filters(self) -> defaultdict[float, float]:
-        """Exponential cascade stages: time constant (seconds) -> amplitude.
+    def filters(self) -> defaultdict[float, float] | _DecayPair:
+        """Predistortion parameters independent of the sampling clock.
 
-        Missing amplitudes default to zero. SOS coefficients are derived from
-        these parameters at sampling time using the actual sample rate and
-        ``inv=True`` (predistortion).
+        Assign ``(amp, tau)`` for a parallel sum of exponential tails, as in
+        ``exp_decay_filter``. Use scalars or equal-length 1D sequences with
+        ``tau`` in seconds. The default mapping ``filters[tau] += amp`` describes
+        cascaded stages. Sampling designs the inverse at the requested rate.
         """
         # Most temporary expression nodes never use filters. Allocate only on
         # access, keeping pulse construction and unfiltered sampling cheap.
@@ -516,9 +557,10 @@ class Waveform(metaclass=_WaveformMeta):
         return self._filters
 
     @filters.setter
-    def filters(self, value: Mapping[float, float] | None):
+    def filters(self, value: _FilterSpec | None):
         if value is not None and not isinstance(value, Mapping):
-            raise TypeError("filters must be a mapping from tau (seconds) to amp")
+            self._filters = _decay_pair(value)
+            return
         # Copy on assignment: metadata on shifted/copied objects is independent.
         self._filters = None if not value else defaultdict(float, value)
 
@@ -544,29 +586,38 @@ class Waveform(metaclass=_WaveformMeta):
             return RealWaveform.from_bytes(data)
         raise ValueError("unsupported waveform block")
 
-    def sample(self, sample_rate=None, out: np.ndarray | None = None,
+    def _sampling_state(self):
+        return (self.start, self.stop, self.min, self.max,
+                self._filters, self.nonlinear, self.label)
+
+    def _restore_sampling_state(self, metadata):
+        (self.start, self.stop, self.min, self.max,
+         self.filters, self.nonlinear, self.label) = metadata
+
+    def _sampling_filters(self, sample_rate, filters):
+        if sample_rate is None:
+            raise TypeError("sample_rate must be a finite positive number")
+        if self.start is None or self.stop is None:
+            raise ValueError("start and stop must be set before sampling")
+        return _prepare_filters(filters, sample_rate, default=self._filters)
+
+    def sample(self, sample_rate: float, out: np.ndarray | None = None,
                chunk_size=None, function_lib=None,
-               filters: Mapping[float, float] | None = None,
+               filters: _FilterSpec | None = None,
                dtype=None, full_scale=1.0, nonlinear=None):
         """Sample, map, filter, limit, then convert to the requested dtype.
 
-        ``filters=None`` uses this object's tau-to-amp cascade; ``filters={}``
-        disables it for this call. Filtering assumes the mapped first sample
-        was held indefinitely before playback. The baseline and filter state
-        persist across chunks of this sampling call.
+        Supply ``sample_rate`` in Hz on every call, after setting ``start`` and
+        ``stop`` in seconds. ``filters=None`` uses the bound parameters.
+        Pass ``(amp, tau)`` or a cascade mapping to override them, or ``{}``
+        to bypass predistortion for this call. Filtering assumes the mapped
+        first sample was held indefinitely before playback. The baseline and
+        filter state persist across chunks of this sampling call.
         """
         minimum, maximum = _amplitude_limits(self)
         if function_lib is not None:
             raise NotImplementedError("custom waveform functions are not supported")
-        if sample_rate is None:
-            sample_rate = self.sample_rate
-        if self.start is None or self.stop is None or sample_rate is None:
-            raise ValueError(
-                f"Waveform is not initialized. {self.start=}, {self.stop=}, "
-                f"{sample_rate=}"
-            )
-        sos = _prepare_filters(self._filters if filters is None else filters,
-                               sample_rate)
+        sos = self._sampling_filters(sample_rate, filters)
         if nonlinear is None:
             nonlinear = self.nonlinear
         dtype, bits = _quantization_bits(dtype, out)
@@ -684,19 +735,13 @@ class Waveform(metaclass=_WaveformMeta):
 class _RealWaveformBase(Waveform):
     """Common real-waveform type; concrete storage is provided by the C core."""
 
-    __slots__ = (
-        "_core", "max", "min", "start", "stop", "sample_rate",
-        "_filters", "nonlinear", "label",
-    )
+    __slots__ = ("_core",)
 
 
 class ComplexWaveform(Waveform):
     """Complex waveform represented by two independent real waveforms."""
 
-    __slots__ = (
-        "_real", "_imag", "max", "min", "start", "stop", "sample_rate",
-        "_filters", "nonlinear", "label",
-    )
+    __slots__ = ("_real", "_imag")
 
     def __init__(self, real=0.0, imag=0.0):
         if isinstance(real, ComplexWaveform):
@@ -728,7 +773,6 @@ class ComplexWaveform(Waveform):
         self.min = -inf
         self.start = None
         self.stop = None
-        self.sample_rate = None
         self._filters = None
         self.nonlinear = None
         self.label = None
@@ -760,7 +804,7 @@ class ComplexWaveform(Waveform):
             _COMPLEX_WAVE_MAGIC, self._real.to_bytes(), self._imag.to_bytes()
         )
 
-    def sample_iq(self, sample_rate=None, out=None, chunk_size=None,
+    def sample_iq(self, sample_rate: float, out=None, chunk_size=None,
                   function_lib=None, filters=None, dtype=np.int16,
                   full_scale=1.0, nonlinear=None):
         return _sample_iq(
@@ -960,20 +1004,14 @@ class ComplexWaveform(Waveform):
         return rf"f_I(t)+i f_Q(t)\quad\mathrm{{on}}\ [{self.begin:g},\,{self.end:g}]"
 
     def __getstate__(self):
-        return (self.to_bytes(), self.max, self.min, self.start, self.stop,
-                self.sample_rate, self._filters, self.nonlinear, self.label)
+        return (self._real._channel_state(), self._imag._channel_state(),
+                self._sampling_state())
 
     def __setstate__(self, state):
-        if len(state) == 8:
-            (data, self.max, self.min, self.start, self.stop, self.sample_rate,
-             self.filters, self.label) = state
-            self.nonlinear = None
-        else:
-            (data, self.max, self.min, self.start, self.stop, self.sample_rate,
-             self.filters, self.nonlinear, self.label) = state
-        restored = type(self).from_bytes(data)
-        self._real = restored._real
-        self._imag = restored._imag
+        real, imag, metadata = state
+        self._real = RealWaveform._from_channel_state(real)
+        self._imag = RealWaveform._from_channel_state(imag)
+        self._restore_sampling_state(metadata)
 
 
 class _WaveVStackMeta(_WaveformMeta):
@@ -987,6 +1025,8 @@ class _WaveVStackMeta(_WaveformMeta):
 
 class WaveVStack(Waveform, metaclass=_WaveVStackMeta):
     """Common base class for real and complex waveform stacks."""
+
+    __slots__ = ("offset", "function_lib")
 
     @classmethod
     def from_bytes(cls, data):
@@ -1012,20 +1052,13 @@ class WaveVStack(Waveform, metaclass=_WaveVStackMeta):
 class _RealWaveVStackBase(WaveVStack):
     """Common real-stack type; concrete storage is provided by the C core."""
 
-    __slots__ = (
-        "start", "stop", "sample_rate", "offset", "_filters", "nonlinear", "label",
-        "function_lib", "_sample_plan_cache", "min", "max",
-    )
+    __slots__ = ("_sample_plan_cache",)
 
 
 class ComplexWaveVStack(WaveVStack):
     """Complex stack represented by two real C stacks."""
 
-    __slots__ = (
-        "_real_stack", "_imag_stack", "start", "stop", "sample_rate",
-        "offset", "shift", "_filters", "nonlinear", "label", "function_lib",
-        "min", "max",
-    )
+    __slots__ = ("_real_stack", "_imag_stack", "shift")
 
     def __init__(self, wlist=(), imag=None):
         if isinstance(wlist, ComplexWaveVStack) and imag is None:
@@ -1068,7 +1101,6 @@ class ComplexWaveVStack(WaveVStack):
         self.max = inf
         self.start = None
         self.stop = None
-        self.sample_rate = None
         self._filters = None
         self.nonlinear = None
         self.label = None
@@ -1184,7 +1216,7 @@ class ComplexWaveVStack(WaveVStack):
             _COMPLEX_STACK_MAGIC, self.real.to_bytes(), self.imag.to_bytes()
         )
 
-    def sample_iq(self, sample_rate=None, out=None, chunk_size=None,
+    def sample_iq(self, sample_rate: float, out=None, chunk_size=None,
                   function_lib=None, filters=None, dtype=np.int16,
                   full_scale=1.0, nonlinear=None):
         return _sample_iq(
@@ -1312,19 +1344,11 @@ class ComplexWaveVStack(WaveVStack):
         return rf"\sum f_I(t)+i\sum f_Q(t)\quad\mathrm{{on}}\ [{self.begin:g},\,{self.end:g}]"
 
     def __getstate__(self):
-        return (self.to_bytes(), self.start, self.stop, self.sample_rate,
-                self._filters, self.nonlinear, self.label, self.min, self.max)
+        return self.to_bytes(), self._sampling_state()
 
     def __setstate__(self, state):
-        self.min, self.max = state[7:] if len(state) == 9 else (-inf, inf)
-        state = state[:7]
-        if len(state) == 6:
-            (data, self.start, self.stop, self.sample_rate,
-             self.filters, self.label) = state
-            self.nonlinear = None
-        else:
-            (data, self.start, self.stop, self.sample_rate,
-             self.filters, self.nonlinear, self.label) = state
+        data, metadata = state
+        self._restore_sampling_state(metadata)
         restored = type(self).from_bytes(data)
         self._real_stack = restored._real_stack
         self._imag_stack = restored._imag_stack
@@ -1352,7 +1376,7 @@ def _c_tick_to_time(value):
 class RealWaveform(_RealWaveformBase):
     """Thin Python owner for the language-neutral WNF4 C core."""
 
-    __slots__ = ("_delay_tick", "_canonical_core_cache")
+    __slots__ = ("_delay_tick", "_scale", "_canonical_core_cache")
 
     def __init__(self, bounds=(inf,), seq=None, min=-inf, max=inf, *,
                  _core=None, _delay_tick=0, _scale=1.0):
@@ -1380,7 +1404,6 @@ class RealWaveform(_RealWaveformBase):
         self.min = min
         self.start = None
         self.stop = None
-        self.sample_rate = None
         self._filters = None
         self.nonlinear = None
         self.label = None
@@ -1480,7 +1503,7 @@ class RealWaveform(_RealWaveformBase):
             values = out
         return values[0] if scalar else values
 
-    def sample(self, sample_rate=None, out=None, chunk_size=None,
+    def sample(self, sample_rate: float, out=None, chunk_size=None,
                function_lib=None, filters=None, dtype=None, full_scale=1.0,
                nonlinear=None):
         minimum, maximum = _amplitude_limits(self)
@@ -1491,12 +1514,7 @@ class RealWaveform(_RealWaveformBase):
             )
         if function_lib is not None:
             raise NotImplementedError("custom C-core functions are unsupported")
-        if sample_rate is None:
-            sample_rate = self.sample_rate
-        if self.start is None or self.stop is None or sample_rate is None:
-            raise ValueError("RealWaveform sampling metadata is incomplete")
-        sos = _prepare_filters(self._filters if filters is None else filters,
-                               sample_rate)
+        sos = self._sampling_filters(sample_rate, filters)
         if nonlinear is None:
             nonlinear = self.nonlinear
         plan = _sampling_plan(self.start, self.stop, sample_rate)
@@ -1670,22 +1688,24 @@ class RealWaveform(_RealWaveformBase):
                 f"bytes={len(self.to_bytes())}, begin={self.begin}, "
                 f"end={self.end})")
 
+    def _channel_state(self):
+        # Materializing a delay can change floating-point comparisons at
+        # pulse boundaries. Keep the original evaluation order across pickle.
+        return self._core.to_bytes(), self._delay_tick, self._scale
+
+    @classmethod
+    def _from_channel_state(cls, state):
+        data, delay, scale = state
+        return cls._from_core(_CWaveformCore.from_bytes(data), delay, scale)
+
     def __getstate__(self):
-        return (self.to_bytes(), self.max, self.min, self.start, self.stop,
-                self.sample_rate, self._filters, self.nonlinear, self.label)
+        return self._channel_state(), self._sampling_state()
 
     def __setstate__(self, state):
         _ensure_c_clock_locked()
-        if len(state) == 8:
-            (data, self.max, self.min, self.start, self.stop, self.sample_rate,
-             self.filters, self.label) = state
-            self.nonlinear = None
-        else:
-            (data, self.max, self.min, self.start, self.stop, self.sample_rate,
-             self.filters, self.nonlinear, self.label) = state
+        (data, self._delay_tick, self._scale), metadata = state
+        self._restore_sampling_state(metadata)
         self._core = _CWaveformCore.from_bytes(data)
-        self._delay_tick = 0
-        self._scale = 1.0
         self._canonical_core_cache = None
 
 
@@ -1761,7 +1781,6 @@ class RealWaveVStack(_RealWaveVStackBase):
         self.max = inf
         self.start = None
         self.stop = None
-        self.sample_rate = None
         self.offset = 0.0
         self._shift_tick = 0
         self._filters = None
@@ -1866,7 +1885,7 @@ class RealWaveVStack(_RealWaveVStackBase):
             values = out
         return values[0] if scalar else values
 
-    def sample(self, sample_rate=None, out=None, chunk_size=None,
+    def sample(self, sample_rate: float, out=None, chunk_size=None,
                filters=None, dtype=None, full_scale=1.0, nonlinear=None,
                **kwargs):
         minimum, maximum = _amplitude_limits(self)
@@ -1875,12 +1894,7 @@ class RealWaveVStack(_RealWaveVStackBase):
                 self, sample_rate, out, chunk_size, filters=filters,
                 dtype=dtype, full_scale=full_scale, nonlinear=nonlinear,
             )
-        if sample_rate is None:
-            sample_rate = self.sample_rate
-        if self.start is None or self.stop is None or sample_rate is None:
-            raise ValueError("RealWaveVStack sampling metadata is incomplete")
-        sos = _prepare_filters(self._filters if filters is None else filters,
-                               sample_rate)
+        sos = self._sampling_filters(sample_rate, filters)
         if nonlinear is None:
             nonlinear = self.nonlinear
         plan = _sampling_plan(self.start, self.stop, sample_rate)
@@ -2069,21 +2083,13 @@ class RealWaveVStack(_RealWaveVStackBase):
         return rf"\sum_{{i=1}}^{{{self._core.event_count}}}f_i(t)"
 
     def __getstate__(self):
-        return (self._core.to_bytes(), self.start, self.stop,
-                self.sample_rate, self.offset, self._shift_tick,
-                self._filters, self.nonlinear, self.label, self.min, self.max)
+        return (self._core.to_bytes(), self._sampling_state(),
+                self.offset, self._shift_tick)
 
     def __setstate__(self, state):
         _ensure_c_clock_locked()
-        self.min, self.max = state[9:] if len(state) == 11 else (-inf, inf)
-        state = state[:9]
-        if len(state) == 8:
-            (data, self.start, self.stop, self.sample_rate, self.offset,
-             self._shift_tick, self.filters, self.label) = state
-            self.nonlinear = None
-        else:
-            (data, self.start, self.stop, self.sample_rate, self.offset,
-             self._shift_tick, self.filters, self.nonlinear, self.label) = state
+        data, metadata, self.offset, self._shift_tick = state
+        self._restore_sampling_state(metadata)
         self._core = _CWaveformStackCore.from_bytes(data)
         self.function_lib = None
         self._sample_plan_cache = None

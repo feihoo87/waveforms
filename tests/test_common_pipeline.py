@@ -36,7 +36,7 @@ def _stack(delays, *, scales=None):
     stack = wf.WaveVStack.from_events(
         [.8 * wf.square(8 / 120e9), -.3 * wf.square(4 / 120e9)],
         np.arange(len(delays), dtype=np.uint32) % 2, delays, scales)
-    stack.start, stack.stop, stack.sample_rate = 0, 120 / 120e9, 120_000_000_000
+    stack.start, stack.stop = 0, 120 / 120e9
     stack.offset = .07
     return stack
 
@@ -119,7 +119,7 @@ def test_gap_initialization_edges_overlap_and_out_of_order(delays, bits, bounds)
     if bits:
         expected = quantize_samples(expected, bits, .7)
     output = np.full_like(expected, 17)
-    assert restored.sample(out=output, full_scale=.7) is output
+    assert restored.sample(120e9, out=output, full_scale=.7) is output
     if bits:
         np.testing.assert_array_equal(output, expected)
     else:
@@ -128,7 +128,7 @@ def test_gap_initialization_edges_overlap_and_out_of_order(delays, bits, bounds)
         np.testing.assert_allclose(output, expected, rtol=1e-15, atol=1e-15)
     first = output.copy()
     output.fill(23)
-    restored.sample(out=output, full_scale=.7)
+    restored.sample(120e9, out=output, full_scale=.7)
     np.testing.assert_array_equal(output, first)
     reference = stack >> (1 / 120e9)
     assert restored.begin == reference.begin
@@ -140,10 +140,10 @@ def test_gap_initialization_edges_overlap_and_out_of_order(delays, bits, bounds)
 def test_gap_initialization_skips_zero_scales_and_empty_templates():
     stack = _stack([8, 30, 70], scales=[0, 1, 0])
     expected = stack._core.sample(0, 120, 1, 1, 0, stack.offset)
-    np.testing.assert_array_equal(stack.sample(), expected)
+    np.testing.assert_array_equal(stack.sample(120e9), expected)
     empty = wf.WaveVStack.from_events([wf.zero()], [0], [0], [1.0])
-    empty.start, empty.stop, empty.sample_rate = 0, 1e-9, 10_000_000_000
-    np.testing.assert_array_equal(empty.sample(), np.zeros(10))
+    empty.start, empty.stop = 0, 1e-9
+    np.testing.assert_array_equal(empty.sample(10e9), np.zeros(10))
 
 
 @pytest.mark.parametrize('bits', [0, 16, 32])
@@ -156,7 +156,7 @@ def test_many_scales_and_sparse_output(bits):
     if bits:
         expected = quantize_samples(expected, bits, .7)
     output = np.full_like(expected, 17)
-    stack.sample(out=output, full_scale=.7)
+    stack.sample(120e9, out=output, full_scale=.7)
     np.testing.assert_array_equal(output, expected)
 
 
@@ -170,18 +170,18 @@ def test_plan_lookup_growth_repeated_keys_and_multiple_tick_phases(templates_cou
     delays = np.arange(count, dtype=np.int64) * 500 + rng.integers(0, 50, count)
     scales = np.resize([.125, -.25, .5], count)
     stack = wf.WaveVStack.from_events(templates, ids, delays, scales)
-    stack.start, stack.stop, stack.sample_rate = 0, count * 500 / 120e9, 2_400_000_000
+    stack.start, stack.stop = 0, count * 500 / 120e9
     restored = pickle.loads(pickle.dumps(stack)) >> (7 / 120e9)
     samples = count * 10
     expected = restored._core.sample(0, samples, 50, 1, 7, 0)
-    np.testing.assert_array_equal(restored.sample(), expected)
+    np.testing.assert_array_equal(restored.sample(2.4e9), expected)
     plan = restored._sample_plan_cache[1]
     assert plan.group_count == len(set(zip(ids, (-(delays + 7)) % 50)))
-    np.testing.assert_array_equal(restored.sample(), expected)
+    np.testing.assert_array_equal(restored.sample(2.4e9), expected)
     # Rebuilding with a different calibration changes phases, not the format.
     restored.shift = 11 / 120e9
     expected = restored._core.sample(0, samples, 50, 1, 11, 0)
-    np.testing.assert_array_equal(restored.sample(), expected)
+    np.testing.assert_array_equal(restored.sample(2.4e9), expected)
 
 
 @pytest.mark.parametrize('stack', [False, True])
@@ -191,8 +191,8 @@ def test_float_output_is_written_directly(stack, rate, monkeypatch):
     wave = wf.cos(2 * np.pi * 30e6)
     if stack:
         wave = wf.WaveVStack([wave * wf.square(2e-6)])
-    wave.start, wave.stop, wave.sample_rate = 0, 1e-6, rate
-    expected = wave.sample()
+    wave.start, wave.stop = 0, 1e-6
+    expected = wave.sample(rate)
     output = np.empty_like(expected)
     finish = module._finish_samples
 
@@ -201,7 +201,7 @@ def test_float_output_is_written_directly(stack, rate, monkeypatch):
         return finish(values, dtype, full_scale, out, *args)
 
     monkeypatch.setattr(module, '_finish_samples', check_direct)
-    assert wave.sample(out=output) is output
+    assert wave.sample(rate, out=output) is output
     np.testing.assert_array_equal(output, expected)
 
 
@@ -212,8 +212,8 @@ def test_output_casting_and_layout_fallbacks(stack, dtype, layout):
     wave = .8 * wf.cos(2 * np.pi * 30e6)
     if stack:
         wave = wf.WaveVStack([wave * wf.square(2e-6)])
-    wave.start, wave.stop, wave.sample_rate = 0, 1e-6, 2_400_000_000
-    expected = wave.sample(dtype=dtype)
+    wave.start, wave.stop = 0, 1e-6
+    expected = wave.sample(2.4e9, dtype=dtype)
     output_dtype = np.complex128 if dtype == np.complex128 else np.float64
     if layout == 'strided':
         output = np.empty(2 * len(expected), dtype=output_dtype)[::2]
@@ -225,18 +225,18 @@ def test_output_casting_and_layout_fallbacks(stack, dtype, layout):
         if layout == 'big_endian':
             output_dtype = np.dtype(output_dtype).newbyteorder('>')
         output = np.empty(expected.shape, dtype=output_dtype)
-    assert wave.sample(dtype=dtype, out=output) is output
+    assert wave.sample(2.4e9, dtype=dtype, out=output) is output
     np.testing.assert_array_equal(output, expected)
 
 
 @pytest.mark.parametrize('stack', [False, True])
 def test_float_output_validation(stack):
     wave = _stack([10, 30]) if stack else wf.cos(1)
-    wave.start, wave.stop, wave.sample_rate = 0, 1e-6, 1_000_000_000
+    wave.start, wave.stop = 0, 1e-6
     for output in (np.empty(999), np.empty((1, 1000))):
         with pytest.raises(ValueError, match='shape'):
-            wave.sample(out=output)
+            wave.sample(1e9, out=output)
     output = np.empty(1000)
     output.flags.writeable = False
     with pytest.raises(ValueError, match='writ'):
-        wave.sample(out=output)
+        wave.sample(1e9, out=output)

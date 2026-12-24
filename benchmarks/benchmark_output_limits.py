@@ -43,6 +43,7 @@ def main():
     result = {"python": sys.version.split()[0], "numpy": np.__version__,
               "events": args.events, "source": str(Path(wf.__file__).parent),
               "warm_median_ms": {}}
+    rate = 2_400_000_000
     for name, spacing, scales in (
         ("repeated", 40e-9, np.ones(args.events)),
         ("many_scales", 40e-9, np.linspace(-.9, .9, args.events)),
@@ -53,30 +54,28 @@ def main():
             np.arange(args.events, dtype=np.int64) * wf.time_to_tick(spacing),
             scales)
         stack.start, stack.stop = -30e-9, args.events * spacing + 30e-9
-        stack.sample_rate = 2_400_000_000
         limited = wf.WaveVStack.from_bytes(stack.to_bytes())
         limited.start, limited.stop = stack.start, stack.stop
-        limited.sample_rate = stack.sample_rate
         limited.min, limited.max = -.17, .23
 
         def reference():
-            values = stack.sample()
+            values = stack.sample(rate)
             np.clip(values, -.17, .23, out=values)
             return quantize_samples(values, 16)
 
         functions = {
-            "unlimited_float": lambda: stack.sample(),
-            "unlimited_int16": lambda: stack.sample(dtype=np.int16),
+            "unlimited_float": lambda: stack.sample(rate),
+            "unlimited_int16": lambda: stack.sample(rate, dtype=np.int16),
             "float_clip_quantize_reference": reference,
         }
         if not args.reference_only:
             expected = reference()
-            np.testing.assert_array_equal(limited.sample(dtype=np.int16), expected)
+            np.testing.assert_array_equal(limited.sample(rate, dtype=np.int16), expected)
             np.testing.assert_array_equal(
-                limited.sample(), np.clip(stack.sample(), -.17, .23))
+                limited.sample(rate), np.clip(stack.sample(rate), -.17, .23))
             functions.update({
-                "limited_float": lambda: limited.sample(),
-                "limited_int16": lambda: limited.sample(dtype=np.int16),
+                "limited_float": lambda: limited.sample(rate),
+                "limited_int16": lambda: limited.sample(rate, dtype=np.int16),
             })
         result["warm_median_ms"][name] = {
             label: measure(function) for label, function in functions.items()}

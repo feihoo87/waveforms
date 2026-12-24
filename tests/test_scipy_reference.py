@@ -40,16 +40,16 @@ def test_filter_forms_and_long_stream(amp, tau, inverse):
 def test_cascade_sample_against_independent_design(rate):
     stages = {50e-9: .12, 200e-9: -.04, 1e-6: .08}
     w = .25 + .5 * wf.cos(2 * np.pi * 7e6)
-    w.start, w.stop, w.sample_rate = 0., 5e-6, rate
-    raw = w.sample()
+    w.start, w.stop = 0., 5e-6
+    raw = w.sample(rate)
     amp, tau = wf.exp_decay_filter_from_cascade([(a, t) for t, a in stages.items()])
     zpk = wf.exp_decay_filter(amp, tau, rate, inv=True, output="zpk")
     sos = signal.zpk2sos(*zpk)
     # Recreate 3.7's sampling path exactly. Mixing two different builds of
     # the recurrence can accumulate differences for poles near unity.
     reference, _ = wf._waveform.sosfilt_samples(raw.copy(), sos, raw[0])
-    np.testing.assert_array_equal(w.sample(filters=stages), reference)
-    np.testing.assert_array_equal(w.sample(filters=stages, dtype=np.int16),
+    np.testing.assert_array_equal(w.sample(rate, filters=stages), reference)
+    np.testing.assert_array_equal(w.sample(rate, filters=stages, dtype=np.int16),
                                   wf._waveform.quantize_samples(reference, 16))
     # Independently check the full stream with SciPy's recurrence on both
     # sets of coefficients, including the coefficients used by sample().

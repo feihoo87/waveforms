@@ -48,7 +48,7 @@ def timed_value(function):
     return value, (time.perf_counter_ns() - start) / 1e6
 
 
-def make_r_stack(kind, event_count, duration, sample_rate):
+def make_r_stack(kind, event_count, duration):
     constructor = {
         "drag": wf.drag,
         "drag_sin": wf.drag_sin,
@@ -69,11 +69,10 @@ def make_r_stack(kind, event_count, duration, sample_rate):
     stack = wf.WaveVStack(waves)
     stack.start = 0.0
     stack.stop = duration
-    stack.sample_rate = sample_rate
     return stack
 
 
-def make_flux_stack(event_count, duration, sample_rate):
+def make_flux_stack(event_count, duration):
     # CZ/iSWAP reconstruct this calibrated shape for every gate.  Do not
     # manually reuse the Python object: discovering that reuse is the job of
     # WaveVStack and is one of the production invariants measured here.
@@ -85,11 +84,10 @@ def make_flux_stack(event_count, duration, sample_rate):
     stack = wf.WaveVStack(waves)
     stack.start = 0.0
     stack.stop = duration
-    stack.sample_rate = sample_rate
     return stack
 
 
-def make_flux_stack_batched(event_count, duration, sample_rate):
+def make_flux_stack_batched(event_count, duration):
     """Compiler-native form: one template plus columnar integer-tick events."""
     template = wf.coshPulse(20e-9, plateau=20e-9, eps=4.0)
     delay_step = wf.time_to_tick(50e-9)
@@ -101,7 +99,6 @@ def make_flux_stack_batched(event_count, duration, sample_rate):
     )
     stack.start = 0.0
     stack.stop = duration
-    stack.sample_rate = sample_rate
     return stack
 
 
@@ -191,22 +188,22 @@ def main():
         factories = [
             (
                 kind,
-                lambda kind=kind, rate=rate: make_r_stack(
-                    kind, args.r_events, args.duration, rate
+                lambda kind=kind: make_r_stack(
+                    kind, args.r_events, args.duration
                 ),
             )
             for kind in ("drag", "drag_sin", "drag_sinx")
         ]
         factories.append((
             "cz_iswap",
-            lambda rate=rate: make_flux_stack(
-                args.flux_events, args.duration, rate
+            lambda: make_flux_stack(
+                args.flux_events, args.duration
             ),
         ))
         factories.append((
             "cz_iswap_batched",
-            lambda rate=rate: make_flux_stack_batched(
-                args.flux_events, args.duration, rate
+            lambda: make_flux_stack_batched(
+                args.flux_events, args.duration
             ),
         ))
         for name, factory in factories:

@@ -39,14 +39,13 @@ def test_wavevstack_filtering_and_chunked_sampling():
     x = np.linspace(-1, 1, 2000, endpoint=False)
 
     stack = WaveVStack([step(0) << 0.5, -step(0)])
-    stack.sample_rate = sample_rate
     stack.start = -1
     stack.stop = 1
     stack.filters = {.04: .2}
     expected = sosfilt(sos, np.heaviside(x + 0.5, 1) - np.heaviside(x, 1))
 
-    assert np.allclose(stack.sample(), expected, atol=1e-6)
-    chunks = np.concatenate(list(stack.sample(chunk_size=137)))
+    assert np.allclose(stack.sample(sample_rate), expected, atol=1e-6)
+    chunks = np.concatenate(list(stack.sample(sample_rate, chunk_size=137)))
     assert np.allclose(chunks, expected, atol=1e-6)
 
 

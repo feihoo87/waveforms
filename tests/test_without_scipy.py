@@ -16,13 +16,14 @@ def check_runtime():
     cascade = wf.exp_decay_filter_to_cascade(amp, tau)
     np.testing.assert_allclose(wf.exp_decay_filter_from_cascade(cascade)[0], amp)
     wave = .8 * wf.cos(2 * np.pi * 7e6)
-    wave.start, wave.stop, wave.sample_rate = 0., 1e-6, 1e9
+    wave.start, wave.stop = 0., 1e-6
     wave.filters = {t: a for a, t in cascade}
     wave.nonlinear = wf.NonlinearMap.from_samples([-1., 0., 1.], [-.6, 0., .9])
-    samples = wave.sample()
+    samples = wave.sample(1e9)
     assert np.isfinite(samples).all()
-    np.testing.assert_allclose(np.concatenate(list(wave.sample(chunk_size=37))), samples)
-    assert wave.sample(dtype=np.int16).dtype == np.int16
+    chunks = wave.sample(1e9, chunk_size=37)
+    np.testing.assert_allclose(np.concatenate(list(chunks)), samples)
+    assert wave.sample(1e9, dtype=np.int16).dtype == np.int16
     assert not freeze(samples).flags.writeable
     assert d.stable_filter(cascade, 1e9)
     distorted = d.distort(samples, cascade, 1e9)

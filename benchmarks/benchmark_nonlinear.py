@@ -45,7 +45,6 @@ def benchmark(count, rate, table_size, repeats):
     waveform = 0.99 * wf.sin(2 * np.pi * 100e6)
     waveform.start = -duration / 2
     waveform.stop = waveform.start + duration
-    waveform.sample_rate = rate
 
     cases = {
         "native_linear_apply": lambda: linear(values),
@@ -54,11 +53,11 @@ def benchmark(count, rate, table_size, repeats):
         "native_linear_int16": lambda: linear._apply_quantized(values, 16),
         "native_cubic_int16": lambda: cubic._apply_quantized(values, 16),
         "scipy_pchip": lambda: scipy_curve(values),
-        "waveform_sample": lambda: waveform.sample(),
-        "waveform_sample_linear": lambda: waveform.sample(nonlinear=linear),
-        "waveform_sample_cubic": lambda: waveform.sample(nonlinear=cubic),
+        "waveform_sample": lambda: waveform.sample(rate),
+        "waveform_sample_linear": lambda: waveform.sample(rate, nonlinear=linear),
+        "waveform_sample_cubic": lambda: waveform.sample(rate, nonlinear=cubic),
         "waveform_sample_cubic_int16": lambda: waveform.sample(
-            nonlinear=cubic, dtype=np.int16),
+            rate, nonlinear=cubic, dtype=np.int16),
     }
     outputs = {name: function() for name, function in cases.items()}
     if np.max(np.abs(outputs["native_linear_apply"]

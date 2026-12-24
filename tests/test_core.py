@@ -27,7 +27,6 @@ def _stack(count, spacing=40e-9):
     ])
     stack.start = -20e-9
     stack.stop = count * spacing
-    stack.sample_rate = RATE
     return stack
 
 
@@ -156,7 +155,6 @@ def test_wave_block_roundtrip_pickle_and_numerics():
     actual = _pulse()
     actual.start = -20e-9
     actual.stop = 20e-9
-    actual.sample_rate = RATE
     actual.label = "pulse"
     data = actual.to_bytes()
     restored = wf.Waveform.from_bytes(data)
@@ -173,7 +171,7 @@ def test_wave_block_roundtrip_pickle_and_numerics():
     assert unpickled == actual
     assert unpickled.start == actual.start
     assert unpickled.stop == actual.stop
-    assert unpickled.sample_rate == actual.sample_rate
+    assert not hasattr(unpickled, "sample_rate")
     assert unpickled.label == actual.label
 
 
@@ -182,10 +180,9 @@ def test_device_grid_sampling_and_output_buffer(dtype):
     actual = _pulse()
     actual.start = -20e-9
     actual.stop = 20e-9
-    actual.sample_rate = RATE
-    result = actual.sample(dtype=dtype)
+    result = actual.sample(RATE, dtype=dtype)
     target = np.empty_like(result)
-    assert actual.sample(dtype=dtype, out=target) is target
+    assert actual.sample(RATE, dtype=dtype, out=target) is target
     assert np.array_equal(target, result)
 
 
@@ -194,7 +191,6 @@ def test_complex_block_roundtrip_and_pickle():
     complex_wave = pulse + 0.5j * (pulse >> 2e-9)
     complex_wave.start = -20e-9
     complex_wave.stop = 20e-9
-    complex_wave.sample_rate = RATE
     complex_wave.label = "iq"
     x = np.linspace(-20e-9, 20e-9, 8192, endpoint=False)
     expected = pulse(x) + 0.5j * (pulse >> 2e-9)(x)
@@ -209,21 +205,31 @@ def test_complex_block_roundtrip_and_pickle():
     assert unpickled.label == complex_wave.label
 
 
+@pytest.mark.parametrize("complex_signal", [False, True])
+def test_pickle_preserves_delayed_pulse_boundaries_across_rates(complex_signal):
+    pulse = .6 * wf.gaussian(12e-9) >> 20e-9
+    wave = pulse + .5j * (pulse >> 5e-9) if complex_signal else pulse
+    wave.start, wave.stop = 0., 200e-9
+    wave.filters = ([.12, -.04], [100e-9, 2e-6])
+    restored = pickle.loads(pickle.dumps(wave))
+    for rate in (1e9, 2.4e9):
+        np.testing.assert_array_equal(restored.sample(rate), wave.sample(rate))
+
+
 def test_stack_sampling_roundtrip_shift_offset_and_pickle():
     actual = _stack(100)
     data = actual.to_bytes()
     restored = wf.WaveVStack.from_bytes(data)
     restored.start = actual.start
     restored.stop = actual.stop
-    restored.sample_rate = actual.sample_rate
 
     assert data[:4] == b"WNS4"
     assert restored.to_bytes() is data
     assert isinstance(wf.RealWaveVStack.from_bytes(data),
                       wf.RealWaveVStack)
-    assert np.array_equal(restored.sample(), actual.sample())
-    assert np.array_equal(restored.sample(dtype=np.int16),
-                          actual.sample(dtype=np.int16))
+    assert np.array_equal(restored.sample(RATE), actual.sample(RATE))
+    assert np.array_equal(restored.sample(RATE, dtype=np.int16),
+                          actual.sample(RATE, dtype=np.int16))
 
     transformed = (actual >> 5e-9) + 0.125
     transformed_restored = wf.WaveVStack.from_bytes(transformed.to_bytes())
@@ -234,7 +240,7 @@ def test_stack_sampling_roundtrip_shift_offset_and_pickle():
     actual.label = "events"
     unpickled = pickle.loads(pickle.dumps(actual, protocol=5))
     assert unpickled == actual
-    assert unpickled.sample_rate == actual.sample_rate
+    assert not hasattr(unpickled, "sample_rate")
     assert unpickled.label == actual.label
 
 
@@ -252,13 +258,12 @@ def test_stack_sample_plan_matches_direct_sampler(dtype, bits):
     ])
     actual.start = -20e-9
     actual.stop = 75 * 40e-9
-    actual.sample_rate = RATE
     actual.offset = 0.071
 
-    first = actual.sample(dtype=dtype)
+    first = actual.sample(RATE, dtype=dtype)
     cache_key, sample_plan = actual._sample_plan_cache
     target = np.empty_like(first)
-    result = actual.sample(dtype=dtype, out=target)
+    result = actual.sample(RATE, dtype=dtype, out=target)
     direct = actual._core.sample(
         cache_key[0], cache_key[1], cache_key[2], cache_key[3],
         cache_key[4], actual.offset, bits, 1.0,
@@ -275,15 +280,14 @@ def test_stack_sample_plan_matches_direct_sampler(dtype, bits):
 def test_overlapping_stack_quantization_and_empty_stack():
     actual = _stack(50, spacing=10e-9)
     for dtype, bits in ((np.int16, 16), (np.int32, 32)):
-        expected = quantize_samples(actual.sample(), bits)
-        assert np.array_equal(actual.sample(dtype=dtype), expected)
+        expected = quantize_samples(actual.sample(RATE), bits)
+        assert np.array_equal(actual.sample(RATE, dtype=dtype), expected)
 
     empty = wf.WaveVStack([])
     empty.start = -1e-9
     empty.stop = 1e-9
-    empty.sample_rate = RATE
     assert empty.to_bytes() == b"WNS4\x02\x00\x00\x00" + b"\x00" * 8
-    assert not np.any(empty.sample())
+    assert not np.any(empty.sample(RATE))
     assert not np.any(wf.WaveVStack.from_bytes(empty.to_bytes())(
         np.linspace(-1e-9, 1e-9, 17)
     ))

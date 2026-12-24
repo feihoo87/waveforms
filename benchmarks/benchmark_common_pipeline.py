@@ -79,7 +79,6 @@ def main():
                   np.resize([.5, -.75, 1.0], events))
         stack = wf.WaveVStack.from_events(templates, ids, delays, scales)
         stack.start, stack.stop = -30e-9, (events - 1) * spacing + 30e-9
-        stack.sample_rate = rate
         cases[name] = stack
         construction[name] = measure(
             lambda: wf.WaveVStack.from_events(templates, ids, delays, scales),
@@ -111,7 +110,7 @@ def main():
             return restored.lower_tick, restored.upper_tick, restored.hash64
 
         timings['decode_and_hash'] = measure(decode_and_hash, args.repeats)
-        sample_count = len(shifted.sample())
+        sample_count = len(shifted.sample(rate))
         timings['prepare_plan'] = measure(
             lambda: stack._core.prepare_sample(
                 wf.time_to_tick(stack.start), sample_count, 50, 1,
@@ -119,32 +118,32 @@ def main():
         # Explicitly include restore, final calibration and first plan build.
         for dtype in (np.float64, np.int16, np.int32):
             label = np.dtype(dtype).name
-            values = shifted.sample(dtype=dtype)
+            values = shifted.sample(rate, dtype=dtype)
             output = np.empty_like(values)
             result['samples'] = len(values)
             result['sha256'][label] = hashlib.sha256(values.tobytes()).hexdigest()
             if args.samples_dir is not None:
                 np.save(args.samples_dir / f'{name}-{label}.npy', values)
             timings['cold_' + label] = measure(
-                lambda: (pickle.loads(payload) >> 2e-9).sample(dtype=dtype),
+                lambda: (pickle.loads(payload) >> 2e-9).sample(rate, dtype=dtype),
                 args.repeats)
             timings['warm_' + label] = measure(
-                lambda: shifted.sample(dtype=dtype), args.repeats)
+                lambda: shifted.sample(rate, dtype=dtype), args.repeats)
             timings['warm_out_' + label] = measure(
-                lambda: shifted.sample(dtype=dtype, out=output), args.repeats)
+                lambda: shifted.sample(rate, dtype=dtype, out=output), args.repeats)
             np.testing.assert_array_equal(output, values)
         shifted.nonlinear = wf.NonlinearMap.from_samples(
             np.linspace(-2, 2, 1025), np.linspace(-2, 2, 1025) ** 3 / 4,
         )
         stack.nonlinear = shifted.nonlinear
         nonlinear_payload = pickle.dumps(stack, protocol=5)
-        nonlinear_values = shifted.sample(dtype=np.int16)
+        nonlinear_values = shifted.sample(rate, dtype=np.int16)
         result['sha256']['nonlinear_int16'] = hashlib.sha256(
             nonlinear_values.tobytes()).hexdigest()
         timings['nonlinear_int16'] = measure(
-            lambda: shifted.sample(dtype=np.int16), args.repeats)
+            lambda: shifted.sample(rate, dtype=np.int16), args.repeats)
         timings['cold_nonlinear_int16'] = measure(
-            lambda: (pickle.loads(nonlinear_payload) >> 2e-9).sample(dtype=np.int16),
+            lambda: (pickle.loads(nonlinear_payload) >> 2e-9).sample(rate, dtype=np.int16),
             args.repeats)
         params = {20e-9: .12, 200e-9: -.04, 2e-6: .08, 10e-6: -.02}
         if isinstance(shifted.filters, Mapping):
@@ -153,18 +152,18 @@ def main():
             amp, tau = wf.exp_decay_filter_from_cascade(
                 [(amp, tau) for tau, amp in params.items()])
             sos = wf.exp_decay_filter(amp, tau, rate, inv=True, output='sos')
-            shifted.filters = sos, shifted.sample()[0]
+            shifted.filters = sos, shifted.sample(rate)[0]
         stack.filters = shifted.filters
         processed_payload = pickle.dumps(stack, protocol=5)
-        values = shifted.sample(dtype=np.int16)
+        values = shifted.sample(rate, dtype=np.int16)
         result['sha256']['processed_int16'] = hashlib.sha256(values.tobytes()).hexdigest()
         if args.samples_dir is not None:
             np.save(args.samples_dir / f'{name}-nonlinear_int16.npy', nonlinear_values)
             np.save(args.samples_dir / f'{name}-processed_int16.npy', values)
         timings['processed_int16'] = measure(
-            lambda: shifted.sample(dtype=np.int16), args.repeats)
+            lambda: shifted.sample(rate, dtype=np.int16), args.repeats)
         timings['cold_processed_int16'] = measure(
-            lambda: (pickle.loads(processed_payload) >> 2e-9).sample(dtype=np.int16),
+            lambda: (pickle.loads(processed_payload) >> 2e-9).sample(rate, dtype=np.int16),
             args.repeats)
         report['cases'][name] = result
     print(json.dumps(report, indent=2))

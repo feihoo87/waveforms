@@ -121,14 +121,13 @@ def test_metadata_pickle_and_removed_experimental_serializers():
     wav *= wf.cos(200)
     wav.start = -10
     wav.stop = 70
-    wav.sample_rate = 20
     wav.label = "pulse"
 
     restored = pickle.loads(pickle.dumps(wav))
     assert restored == wav
     assert restored.start == wav.start
     assert restored.stop == wav.stop
-    assert restored.sample_rate == wav.sample_rate
+    assert not hasattr(restored, "sample_rate")
     assert restored.label == wav.label
     for name in ("tolist", "fromlist", "totree", "fromtree", "_as_v1"):
         assert not hasattr(wav, name)
@@ -258,11 +257,11 @@ def test_filters_and_chunked_sampling():
     wav = wf.step(0)
     wav.start = -1
     wav.stop = 1
-    wav.sample_rate = sample_rate
     wav.filters = {.04: .2}
     expected = sosfilt(sos, np.heaviside(x, 1))
-    assert np.allclose(wav.sample(), expected)
-    assert np.allclose(np.concatenate(list(wav.sample(chunk_size=137))), expected)
+    assert np.allclose(wav.sample(sample_rate), expected)
+    chunks = wav.sample(sample_rate, chunk_size=137)
+    assert np.allclose(np.concatenate(list(chunks)), expected)
 
 
 def test_wavevstack_template_sharing_operations_and_roundtrip():

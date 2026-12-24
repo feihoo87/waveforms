@@ -50,24 +50,24 @@ def main():
         np.arange(args.events, dtype=np.int64) * wf.time_to_tick(40e-9),
         np.ones(args.events))
     raw.start, raw.stop = -30e-9, args.events * 40e-9 + 30e-9
-    raw.sample_rate = 2_400_000_000
+    rate = 2_400_000_000
     wave = wf.WaveVStack.from_bytes(raw.to_bytes())
-    wave.start, wave.stop, wave.sample_rate = raw.start, raw.stop, raw.sample_rate
+    wave.start, wave.stop = raw.start, raw.stop
     wave.min, wave.max = -.17, .23
-    raw_values = raw.sample()
+    raw_values = raw.sample(rate)
     target = np.empty(len(raw_values), dtype=np.int16)
     result = {"python": sys.version.split()[0], "numpy": np.__version__,
               "scipy": scipy.__version__, "machine": platform.machine(),
               "events": args.events, "samples": len(raw_values),
               "source": str(Path(wf.__file__).parent),
-              "unfiltered_int16_ms": measure(lambda: raw.sample(dtype=np.int16)),
+              "unfiltered_int16_ms": measure(lambda: raw.sample(rate, dtype=np.int16)),
               "warm_median_ms": {}}
     for sections in (1, 4, 8):
         params = dict(zip(np.geomspace(1e-9, 1e-5, sections * 2),
                           np.resize([.02, -.01], sections * 2)))
         amp, tau = wf.exp_decay_filter_from_cascade(
             [(amp, tau) for tau, amp in params.items()])
-        sos = wf.exp_decay_filter(amp, tau, raw.sample_rate, inv=True, output="sos")
+        sos = wf.exp_decay_filter(amp, tau, rate, inv=True, output="sos")
         initial = raw_values[0]
         # Keep cross-version comparisons on identical coefficients/baselines.
         wave.filters = params if isinstance(wave.filters, Mapping) else (sos, initial)
@@ -75,15 +75,15 @@ def main():
         expected16 = quantize_samples(expected, 16)
 
         def chunks():
-            for _ in wave.sample(chunk_size=16_384, out=target):
+            for _ in wave.sample(rate, chunk_size=16_384, out=target):
                 pass
             return target
 
         functions = {
-            "float64": lambda: wave.sample(),
-            "int16": lambda: wave.sample(dtype=np.int16),
-            "int32": lambda: wave.sample(dtype=np.int32),
-            "int16_out": lambda: wave.sample(out=target),
+            "float64": lambda: wave.sample(rate),
+            "int16": lambda: wave.sample(rate, dtype=np.int16),
+            "int32": lambda: wave.sample(rate, dtype=np.int32),
+            "int16_out": lambda: wave.sample(rate, out=target),
             "int16_chunk16384": chunks,
         }
         np.testing.assert_allclose(functions["float64"](), expected,
